@@ -1,6 +1,6 @@
 {
   "name": "keepass-launcher",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Firefox extension: unlock KeePass and open your sites in a private window, signed in",
   "scripts": {

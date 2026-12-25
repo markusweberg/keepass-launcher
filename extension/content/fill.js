@@ -13,17 +13,26 @@
   const QUIET_MAX_MS = 4000;
   const REFILL_DELAY_MS = 300;
   const SUBMIT_DELAY_MS = 150;
+  // Limits for the wait before submitting, counted only while the tab is visible.
+  const WIDGET_WAIT_MS = 120000; // on-screen widget; the user may have to solve it
+  const HIDDEN_WIDGET_WAIT_MS = 15000;
+  const WIDGET_LOAD_WAIT_MS = 3000;
+  const DISABLED_BUTTON_WAIT_MS = 15000;
   const SUBMIT_TEXT = /log ?in|sign ?in|continue|next|submit|logg inn|logga in|anmelden|fortsett|neste|weiter/i;
   const TEXT_TYPES = new Set(['text', 'email', 'tel']);
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  function isVisible(el) {
-    if (!el || !el.isConnected || el.disabled || el.readOnly) return false;
+  function isShown(el) {
+    if (!el || !el.isConnected) return false;
     const rect = el.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) return false;
     const style = getComputedStyle(el);
     return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
+  }
+
+  function isVisible(el) {
+    return isShown(el) && !el.disabled && !el.readOnly;
   }
 
   function query(selector) {
@@ -143,28 +152,114 @@
     if (found.password && credentials.password != null) setValue(found.password, credentials.password);
   }
 
-  function submit(field, submitSelector) {
+  // The button that submits the field's form (or page). Buttons for which
+  // accept() is false are passed over.
+  function findSubmitButton(field, submitSelector, accept) {
     const custom = query(submitSelector);
-    if (custom) {
-      custom.click();
-      return;
+    if (custom) return custom;
+    if (field.form) {
+      return [...field.form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')]
+        .find(accept) || null;
     }
-    const form = field.form;
-    if (form) {
-      const button = [...form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')]
-        .find(isVisible);
-      if (button) {
-        button.click();
-        return;
+    return [...document.querySelectorAll('button, input[type="submit"], [role="button"]')]
+      .filter(accept)
+      .find((el) => SUBMIT_TEXT.test(el.textContent || el.value || el.getAttribute('aria-label') || '')) || null;
+  }
+
+  // Verification widgets (captchas) put a token in a form field once they are
+  // done. Returns a list of { shown } for the ones that have no token yet. This
+  // only observes the widgets; solving them is up to the widget or the user.
+  function pendingWidgets(form) {
+    const pending = [];
+    // A widget inside another form (sign-up, newsletter) is irrelevant here.
+    const relevant = (el) => {
+      const owner = el.form || el.closest('form');
+      return !owner || !form || owner === form;
+    };
+    const all = (selector) => [...document.querySelectorAll(selector)].filter(relevant);
+
+    // Cloudflare Turnstile. The container is empty until its script has loaded.
+    const turnstileInput = 'input[name="cf-turnstile-response"], input[id^="cf-chl-widget-"]';
+    for (const input of all(turnstileInput)) {
+      if (!input.value) pending.push({ shown: isShown(input.parentElement) });
+    }
+    for (const el of all('.cf-turnstile:not([data-execution="execute"])')) {
+      if (!el.querySelector(turnstileInput)) pending.push({ shown: false });
+    }
+
+    // reCAPTCHA and hCaptcha. Their invisible variants (and reCAPTCHA v3) only
+    // produce a token after submitting, so only an on-screen checkbox counts.
+    for (const field of all('textarea[name="g-recaptcha-response"], textarea[name="h-captcha-response"]')) {
+      const frame = field.parentElement.querySelector('iframe');
+      if (!field.value && isShown(frame) && !/[?&#]size=invisible/.test(frame.src)) pending.push({ shown: true });
+    }
+    for (const el of all('.g-recaptcha, .h-captcha')) {
+      if (el.matches('div:not([data-size="invisible"])') && !el.querySelector('textarea')) pending.push({ shown: false });
+    }
+
+    // Friendly Captcha uses values such as ".UNFINISHED" until it is done.
+    for (const input of all('input[name="frc-captcha-solution"], input[name="frc-captcha-response"]')) {
+      if (!input.value || input.value.startsWith('.')) pending.push({ shown: isShown(input.parentElement) });
+    }
+
+    // ALTCHA
+    for (const el of all('altcha-widget:not([auto="onsubmit"])')) {
+      const state = el.querySelector('[data-state]')?.getAttribute('data-state');
+      if (state !== 'verified') pending.push({ shown: isShown(el) });
+    }
+    return pending;
+  }
+
+  // What currently stands in the way of submitting: null, or how long to wait
+  // for it and whether to submit anyway after that.
+  function submitBlocker(field, submitSelector) {
+    const widgets = pendingWidgets(field.form);
+    if (widgets.some((widget) => widget.shown)) {
+      return { kind: 'widget', limitMs: WIDGET_WAIT_MS, submitAfter: false };
+    }
+    if (widgets.length) return { kind: 'hidden-widget', limitMs: HIDDEN_WIDGET_WAIT_MS, submitAfter: true };
+    // Turnstile's script is on the page, but it has not rendered a widget (yet).
+    if (document.querySelector('script[src*="challenges.cloudflare.com/turnstile/"]') &&
+        !document.querySelector('.cf-turnstile, input[name="cf-turnstile-response"], input[id^="cf-chl-widget-"]')) {
+      return { kind: 'widget-load', limitMs: WIDGET_LOAD_WAIT_MS, submitAfter: true };
+    }
+    // Many sites keep the button disabled until their verification is done.
+    const button = findSubmitButton(field, submitSelector, isShown);
+    if (button && (button.disabled || button.getAttribute('aria-disabled') === 'true')) {
+      return { kind: 'button', limitMs: DISABLED_BUTTON_WAIT_MS, submitAfter: true };
+    }
+    return null;
+  }
+
+  // Waits until the page is ready to be submitted. Resolves to the login fields
+  // as they are then, or null if it must not be submitted. Widgets may pause in
+  // background tabs, so time there does not count towards the limit.
+  async function waitUntilSubmittable(config) {
+    let kind = null;
+    let waited = 0;
+    for (;;) {
+      const found = detect(config);
+      if (!found) return null;
+      const blocker = submitBlocker(found.password || found.username, config.selectors.submit);
+      if (!blocker) return found;
+      if (blocker.kind !== kind) {
+        kind = blocker.kind;
+        waited = 0;
       }
-      form.requestSubmit();
-      return;
+      if (waited >= blocker.limitMs) return blocker.submitAfter ? found : null;
+      await sleep(POLL_MS);
+      if (!document.hidden) waited += POLL_MS;
     }
-    const button = [...document.querySelectorAll('button, input[type="submit"], [role="button"]')]
-      .filter(isVisible)
-      .find((el) => SUBMIT_TEXT.test(el.textContent || el.value || el.getAttribute('aria-label') || ''));
+  }
+
+  function submit(field, submitSelector) {
+    const button = findSubmitButton(field, submitSelector, isVisible);
     if (button) {
       button.click();
+      return;
+    }
+    if (field.form) {
+      field.form.requestSubmit();
       return;
     }
     for (const type of ['keydown', 'keypress', 'keyup']) {
@@ -194,12 +289,18 @@
         // Fill again on freshly found fields right before submitting, in case the
         // page replaced the inputs or reset its state in the meantime.
         await sleep(REFILL_DELAY_MS);
-        found = detect(config);
-        if (!found) return;
-        fill(found, credentials);
-        await sleep(SUBMIT_DELAY_MS);
-        submit(found.password || found.username, config.selectors.submit);
-        submitted = true;
+        const { step } = found;
+        found = await waitUntilSubmittable(config);
+        if (found && found.step !== step) return;
+        if (found) {
+          fill(found, credentials);
+          await sleep(SUBMIT_DELAY_MS);
+          submit(found.password || found.username, config.selectors.submit);
+          submitted = true;
+        } else {
+          found = detect(config);
+          if (!found) return;
+        }
       }
       await browser.runtime.sendMessage({ type: 'kpl:filled', step: found.step, submitted });
 

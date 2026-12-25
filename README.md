@@ -76,6 +76,12 @@ to add.
 **Two-step logins** (username page, then password page) are detected automatically when
 the username field has `autocomplete="username"`; otherwise set `kpl.username`.
 
+**Verification steps**: if the login page has a Cloudflare Turnstile, reCAPTCHA,
+hCaptcha, Friendly Captcha or ALTCHA widget, or a disabled login button, the form is
+filled right away but only submitted once the verification is done. If the widget needs
+a click or a puzzle, solve it yourself and the login continues. A widget that is still
+unsolved after two minutes of viewing the tab leaves the form filled but not submitted.
+
 After the password has been submitted once, a tab is not filled again (so a wrong
 password can't cause a login loop). Use *Fill login on current tab* in the popup to
 fill manually; it fills without submitting, and also works on tabs you opened yourself
